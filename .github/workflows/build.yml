@@ -91,3 +91,80 @@ jobs:
             org.opencontainers.image.base.digest=${{ steps.check.outputs.base }}
           cache-from: type=gha,scope=${{ matrix.tag }}
           cache-to: type=gha,mode=max,scope=${{ matrix.tag }}
+  stamp:
+    # Keeps GitHub from auto-disabling this schedule after 60 days without a commit:
+    # after a real build it stamps the new Plex version into the README, and if the
+    # last stamp ever gets 45 days old (a long gap between Plex releases) it refreshes
+    # the activity date instead. Both are commits, and commits are what the clock watches.
+    needs: build
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: master
+
+      - name: Update the README build stamp
+        run: |
+          today=$(date -u +%F)
+          stamped_version=$(grep -oP 'Plex Media Server \K[0-9]+(\.[0-9]+)+' README.md)
+          stamped_built=$(grep -oP '\(built \K[0-9]{4}-[0-9]{2}-[0-9]{2}' README.md)
+          stamped_activity=$(grep -oP 'Last repo activity:\*\* \K[0-9]{4}-[0-9]{2}-[0-9]{2}' README.md)
+
+          # The Plex version that was actually built: read the base digest off the published
+          # image's label (same trick as the check step), then find the matching version tag
+          base=$(docker buildx imagetools inspect "$GHCR_IMAGE:latest" --format '{{json .Image}}' \
+            | jq -r '(if has("config") then . else .["linux/amd64"] end).config.Labels["org.opencontainers.image.base.digest"] // empty') || base=""
+          if [ -z "$base" ]; then
+            base=$(docker buildx imagetools inspect "$BASE_IMAGE" --format '{{json .Manifest}}' | jq -r .digest)
+          fi
+          version=$(curl -s "https://hub.docker.com/v2/repositories/plexinc/pms-docker/tags?page_size=100" \
+            | jq -r --arg d "$base" '[.results[] | select(.digest == $d) | .name | select(test("^[0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+"))][0] // empty' \
+            | cut -d- -f1)
+          echo "Built from base $base (Plex Media Server ${version:-unknown}); stamped: $stamped_version, built $stamped_built, activity $stamped_activity"
+
+          build_date="$stamped_built"
+          activity="$stamped_activity"
+          msg=""
+          if [ -n "$version" ] && [ "$version" != "$stamped_version" ]; then
+            build_date="$today"
+            activity="$today"
+            msg="Stamp build of Plex Media Server $version [skip ci]"
+          else
+            version="$stamped_version"
+            age=$(( ($(date -u +%s) - $(date -u -d "$stamped_activity" +%s)) / 86400 ))
+            echo "Stamp age: $age day(s)"
+            if [ "$age" -ge 45 ]; then
+              activity="$today"
+              msg="Refresh repo activity stamp (45-day backstop) [skip ci]"
+            fi
+          fi
+
+          if [ -z "$msg" ]; then
+            echo "Stamp is current; nothing to commit"
+            exit 0
+          fi
+
+          python3 - "$version" "$build_date" "$activity" <<'PYEOF'
+          import re, sys
+          version, build_date, activity = sys.argv[1:4]
+          block = ("<!-- build-stamp:start -->\n"
+                   "**Latest build:** Plex Media Server " + version + " (built " + build_date + ")\n"
+                   "**Last repo activity:** " + activity + "\n"
+                   "<!-- build-stamp:end -->")
+          text = open("README.md").read()
+          new, n = re.subn(r"<!-- build-stamp:start -->.*?<!-- build-stamp:end -->", block, text, flags=re.S)
+          if n != 1:
+              raise SystemExit("build stamp block not found in README.md")
+          open("README.md", "w").write(new)
+          print("Stamp updated:", block)
+          PYEOF
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add README.md
+          git commit -m "$msg"
+          git push
+          
